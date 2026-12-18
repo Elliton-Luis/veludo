@@ -15,7 +15,8 @@ from voz.cli import main  # noqa: E402
 from voz.processor import process_audio  # noqa: E402
 from voz.profiles import PROFILES, get_profile  # noqa: E402
 from voz.recorder import compute_levels_db  # noqa: E402
-from voz.tui import VeludoTUI, _scan_recordings, _spark_char  # noqa: E402
+from voz.storage import delete_recording, get_music_dir, profile_entry_dir, scan_recordings  # noqa: E402
+from voz.tui import VeludoTUI, _spark_char  # noqa: E402
 
 
 class TestVoz(unittest.TestCase):
@@ -102,27 +103,32 @@ class TestVoz(unittest.TestCase):
                 ],
                 check=True,
             )
-            rc = main(["tratar", str(in_wav), "-p", "podcast", "--sem-menu"])
+            rc = main(["tratar", str(in_wav), "-p", "podcast", "-o", str(tmp_path), "--sem-menu"])
             self.assertEqual(rc, 0)
-            self.assertTrue((tmp_path / "voz_teste_tratado.wav").exists())
-            self.assertTrue((tmp_path / "voz_teste_tratado.mp3").exists())
+            self.assertTrue((tmp_path / "tratado.wav").exists())
+            self.assertTrue((tmp_path / "tratado.mp3").exists())
 
-    def test_tui_state_and_scan(self) -> None:
+    def test_storage_profile_folders_and_delete(self) -> None:
+        self.assertTrue(str(get_music_dir()).endswith(("Músicas", "Music")))
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            rec_dir = tmp_path / "2026-12-18_12-00-00"
-            rec_dir.mkdir()
+            rec_dir = profile_entry_dir(tmp_path, "youtube", "2026-12-18_12-00-00")
+            rec_dir.mkdir(parents=True)
             (rec_dir / "original.wav").write_bytes(b"")
             (rec_dir / "tratado.wav").write_bytes(b"")
 
-            entries = _scan_recordings(tmp_path)
+            entries = scan_recordings(tmp_path)
             self.assertEqual(len(entries), 1)
             self.assertEqual(entries[0].name, "2026-12-18_12-00-00")
+            self.assertEqual(entries[0].profile_name, "youtube")
 
             tui = VeludoTUI(recordings_dir=tmp_path, initial_profile="youtube")
             self.assertEqual(tui.current_profile.name, "youtube")
             self.assertEqual(len(tui.entries), 1)
             self.assertEqual(_spark_char(-96.0), " ")
+
+            delete_recording(rec_dir)
+            self.assertEqual(scan_recordings(tmp_path), [])
 
 
 if __name__ == "__main__":

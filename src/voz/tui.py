@@ -24,66 +24,14 @@ from voz.recorder import (
     compute_levels_db,
     list_sources,
 )
+from voz.storage import (
+    RecordingEntry,
+    delete_recording,
+    profile_entry_dir,
+    scan_recordings,
+)
 
 SPARK_CHARS = " ▁▂▃▄▅▆▇█"
-
-
-@dataclass
-class RecordingEntry:
-    """Entrada de gravação ou áudio importado exibida na lista da TUI."""
-
-    name: str
-    folder: Path
-    original_path: Path
-    treated_wav: Path
-    treated_mp3: Path | None
-    duration_sec: float
-    profile_name: str
-    summary: str = ""
-
-
-def _wav_duration(path: Path) -> float:
-    if not path.exists() or path.suffix.lower() != ".wav":
-        return 0.0
-    try:
-        with wave.open(str(path), "rb") as wf:
-            frames = wf.getnframes()
-            rate = wf.getframerate()
-            return frames / rate if rate > 0 else 0.0
-    except (wave.Error, EOFError, OSError):
-        return 0.0
-
-
-def _scan_recordings(base_dir: Path) -> list[RecordingEntry]:
-    """Carrega gravações existentes ordenadas da mais recente para a mais antiga."""
-    if not base_dir.exists():
-        return []
-    entries: list[RecordingEntry] = []
-    for folder in sorted(base_dir.iterdir(), reverse=True):
-        if not folder.is_dir():
-            continue
-        orig = folder / "original.wav"
-        if not orig.exists():
-            # Suporta áudios importados com outro nome/extensão
-            originals = [p for p in folder.glob("original.*") if p.is_file()]
-            if not originals:
-                continue
-            orig = originals[0]
-        treated_wav = folder / "tratado.wav"
-        treated_mp3 = folder / "tratado.mp3"
-        dur = _wav_duration(treated_wav if treated_wav.exists() else orig)
-        entries.append(
-            RecordingEntry(
-                name=folder.name,
-                folder=folder,
-                original_path=orig,
-                treated_wav=treated_wav,
-                treated_mp3=treated_mp3 if treated_mp3.exists() else None,
-                duration_sec=dur,
-                profile_name="-",
-            )
-        )
-    return entries
 
 
 def _safe_addstr(win: curses.window, y: int, x: int, text: str, attr: int = 0) -> None:
@@ -134,7 +82,7 @@ class VeludoTUI:
         )
         self.sources: list[AudioSource] = list_sources(include_monitors=False)
         self.mic_idx: int = -1  # -1 = padrão do sistema
-        self.entries: list[RecordingEntry] = _scan_recordings(self.recordings_dir)
+        self.entries: list[RecordingEntry] = scan_recordings(self.recordings_dir)
         self.selected_idx: int = 0
         self.status_msg: str = "Pronto. Pressione [R] para gravar ou [I] para importar um áudio."
         self.status_color: int = 2
@@ -261,14 +209,15 @@ class VeludoTUI:
                 is_sel = real_idx == self.selected_idx
                 prefix = "▶ " if is_sel else "  "
                 status = "✓ tratado" if entry.treated_wav.exists() else "original"
-                line = f"{prefix}{entry.name:<30}  {entry.duration_sec:5.1f}s   [{status}]"
+                prof_tag = f"[{entry.profile_name}]"
+                line = f"{prefix}{entry.name:<28} {prof_tag:<10} {entry.duration_sec:5.1f}s  {status}"
                 attr = (curses.color_pair(5) | curses.A_BOLD) if is_sel else curses.color_pair(6)
                 _safe_addstr(stdscr, 16 + row_i, 2, line, attr)
 
         # Footer
         footer = (
-            " [R] Gravar  [I] Importar  [A] Original  [B] Tratado  "
-            "[C] Comparar A/B  [P] Reaplicar Perfil  [M] Mic  [Q] Sair "
+            " [R] Gravar  [I] Importar  [A] Orig  [B] Trat  "
+            "[C] A/B  [P] Perfil  [D] Deletar  [M] Mic  [Q] Sair "
         )
         _safe_addstr(stdscr, max_y - 1, 0, footer.ljust(max_x - 1), curses.color_pair(5))
         stdscr.refresh()
@@ -317,7 +266,7 @@ class VeludoTUI:
             profile=profile,
             output_mp3=treated_mp3,
         )
-        self.entries = _scan_recordings(self.recordings_dir)
+        self.entries = scan_recordings(self.recordings_dir)
         for i, e in enumerate(self.entries):
             if e.folder == folder:
                 self.selected_idx = i
@@ -333,7 +282,7 @@ class VeludoTUI:
 
     def _do_record(self, stdscr: curses.window) -> None:
         timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        folder = self.recordings_dir / timestamp
+        folder = profile_entry_dir(self.recordings_dir, self.current_profile.name, timestamp)
         folder.mkdir(parents=True, exist_ok=True)
         orig_wav = folder / "original.wav"
 
@@ -520,7 +469,11 @@ class VeludoTUI:
                         self.status_color = 4
                     else:
                         ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-                        folder = self.recordings_dir / f"{ts}_{src_path.stem[:24]}"
+                        folder = profile_entry_dir(
+                            self.recordings_dir,
+                            self.current_profile.name,
+                            f"{ts}_{src_path.stem[:24]}",
+                        )
                         try:
                             self._process_and_store(stdscr, src_path, folder, is_import=True)
                         except Exception as exc:  # noqa: BLE001
@@ -532,11 +485,44 @@ class VeludoTUI:
                     self.status_msg = "Selecione uma gravação para reaplicar o perfil."
                     self.status_color = 3
                 else:
+                    target_folder = profile_entry_dir(
+                        self.recordings_dir, self.current_profile.name, entry.name
+                    )
                     try:
-                        self._process_and_store(stdscr, entry.original_path, entry.folder, is_import=False)
+                        move_orig = entry.original_path
+                        if target_folder.resolve() != entry.folder.resolve():
+                            target_folder.mkdir(parents=True, exist_ok=True)
+                            new_orig = target_folder / entry.original_path.name
+                            shutil.copy2(entry.original_path, new_orig)
+                            move_orig = new_orig
+                        self._process_and_store(stdscr, move_orig, target_folder, is_import=False)
                     except Exception as exc:  # noqa: BLE001
                         self.status_msg = f"Erro ao reprocessar: {exc}"
                         self.status_color = 4
+            elif ch in (ord("d"), ord("D"), curses.KEY_DC):
+                entry = self.selected_entry
+                if not entry:
+                    self.status_msg = "Selecione uma gravação para deletar."
+                    self.status_color = 3
+                else:
+                    confirm = self._prompt_input(
+                        stdscr, f"Deletar '{entry.name}' ({entry.profile_name})? [s/N]: "
+                    )
+                    if confirm and confirm.lower() in ("s", "sim", "y", "yes"):
+                        try:
+                            delete_recording(entry.folder)
+                            self.entries = scan_recordings(self.recordings_dir)
+                            if self.selected_idx >= len(self.entries):
+                                self.selected_idx = max(0, len(self.entries) - 1)
+                            self.last_metrics = ""
+                            self.status_msg = f"✓ Gravação '{entry.name}' deletada."
+                            self.status_color = 2
+                        except Exception as exc:  # noqa: BLE001
+                            self.status_msg = f"Erro ao deletar: {exc}"
+                            self.status_color = 4
+                    else:
+                        self.status_msg = "Exclusão cancelada."
+                        self.status_color = 3
             elif ch in (ord("a"), ord("A")):
                 self._do_play(stdscr, "A", allow_ab=False)
             elif ch in (ord("b"), ord("B")):

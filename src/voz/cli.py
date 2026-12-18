@@ -11,9 +11,10 @@ from voz.player import compare_ab, play_file
 from voz.processor import ProcessResult, process_audio
 from voz.profiles import DEFAULT_PROFILE, PROFILES, VoiceProfile, get_profile
 from voz.recorder import list_sources, record_audio
+from voz.storage import delete_recording, get_recordings_root, profile_entry_dir, scan_recordings
 from voz.tui import launch_tui
 
-DEFAULT_RECORDINGS_DIR = Path.home() / "Gravacoes" / "veludo"
+DEFAULT_RECORDINGS_DIR = get_recordings_root()
 
 
 def _slugify(text: str) -> str:
@@ -113,7 +114,11 @@ def _cmd_gravar(args: argparse.Namespace) -> int:
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     base_name = f"{timestamp}_{_slugify(args.nome)}" if args.nome else timestamp
 
-    out_dir = Path(args.saida) if args.saida else (DEFAULT_RECORDINGS_DIR / base_name)
+    out_dir = (
+        Path(args.saida)
+        if args.saida
+        else profile_entry_dir(DEFAULT_RECORDINGS_DIR, profile.name, base_name)
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     original_wav = out_dir / "original.wav"
@@ -154,10 +159,14 @@ def _cmd_tratar(args: argparse.Namespace) -> int:
         print(f"Erro: arquivo não encontrado: {input_path}", file=sys.stderr)
         return 1
 
-    out_dir = Path(args.saida).expanduser().resolve() if args.saida else input_path.parent
-    stem = input_path.stem
-    treated_wav = out_dir / f"{stem}_tratado.wav"
-    treated_mp3 = None if args.sem_mp3 else (out_dir / f"{stem}_tratado.mp3")
+    out_dir = (
+        Path(args.saida).expanduser().resolve()
+        if args.saida
+        else profile_entry_dir(DEFAULT_RECORDINGS_DIR, profile.name, input_path.stem)
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    treated_wav = out_dir / "tratado.wav"
+    treated_mp3 = None if args.sem_mp3 else (out_dir / "tratado.mp3")
 
     _print_banner()
     print(f"Importando: {input_path.name} | Perfil: \033[1m{profile.label}\033[0m")
@@ -199,6 +208,28 @@ def _cmd_dispositivos(args: argparse.Namespace) -> int:
     for src in sources:
         tag = " [monitor]" if src.is_monitor else ""
         print(f"  [{src.index}] {src.name}{tag}")
+    return 0
+
+
+def _cmd_deletar(args: argparse.Namespace) -> int:
+    alvo = Path(args.alvo).expanduser()
+    if alvo.exists() and alvo.is_dir():
+        target_dir = alvo
+    else:
+        matches = [e for e in scan_recordings(DEFAULT_RECORDINGS_DIR) if e.name == args.alvo]
+        if not matches:
+            print(f"Erro: gravação '{args.alvo}' não encontrada.", file=sys.stderr)
+            return 1
+        target_dir = matches[0].folder
+
+    if not args.sim:
+        resp = input(f"Deletar permanentemente '{target_dir}'? [s/N]: ").strip().lower()
+        if resp not in ("s", "sim", "y", "yes"):
+            print("Cancelado.")
+            return 0
+
+    delete_recording(target_dir)
+    print(f"✓ Gravação removida: {target_dir}")
     return 0
 
 
@@ -294,6 +325,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_dev.add_argument("--todos", action="store_true", help="Incluir fontes de monitor")
     p_dev.set_defaults(func=_cmd_dispositivos)
+
+    # deletar
+    p_del = sub.add_parser(
+        "deletar",
+        aliases=["del", "rm"],
+        help="Deletar uma gravação salva pelo nome ou caminho",
+    )
+    p_del.add_argument("alvo", help="Nome da gravação ou caminho da pasta")
+    p_del.add_argument("-s", "--sim", action="store_true", help="Confirmar sem perguntar")
+    p_del.set_defaults(func=_cmd_deletar)
 
     return parser
 
